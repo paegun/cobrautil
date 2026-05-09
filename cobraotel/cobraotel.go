@@ -40,6 +40,7 @@ func New(serviceName string, opts ...Option) *Builder {
 		serviceName: stringz.DefaultEmpty(serviceName, bi.Main.Path),
 		preRunLevel: 0,
 		logger:      logr.Discard(),
+		tracerProviderShutdown: func() {},
 	}
 	for _, configure := range opts {
 		configure(b)
@@ -53,6 +54,12 @@ type Builder struct {
 	serviceName string
 	logger      logr.Logger
 	preRunLevel int
+
+	tracerProviderShutdown func()
+}
+
+func (b *Builder) Shutdown() {
+	b.tracerProviderShutdown()
 }
 
 func (b *Builder) prefix(s string) string {
@@ -147,13 +154,18 @@ func (b *Builder) RunE() cobrautil.CobraRunFunc {
 			if insecure {
 				opts = append(opts, otlptracehttp.WithInsecure())
 			}
-			exporter, err = otlptrace.New(context.Background(), otlptracehttp.NewClient(opts...))
+			ctx := context.Background()
+			exporter, err = otlptrace.New(ctx, otlptracehttp.NewClient(opts...))
 			if err != nil {
 				return err
 			}
 
-			if err := initOtelTracer(exporter, serviceName, propagators, sampleRatio); err != nil {
+			if tracerProvider, err := initOtelTracer(exporter, serviceName, propagators, sampleRatio); err != nil {
 				return err
+			} else {
+				b.tracerProviderShutdown = func() {
+					tracerProvider.Shutdown(ctx)
+				}
 			}
 		case "otlpgrpc":
 			var opts []otlptracegrpc.Option
@@ -164,13 +176,18 @@ func (b *Builder) RunE() cobrautil.CobraRunFunc {
 				opts = append(opts, otlptracegrpc.WithInsecure())
 			}
 
-			exporter, err = otlptrace.New(context.Background(), otlptracegrpc.NewClient(opts...))
+			ctx := context.Background()
+			exporter, err = otlptrace.New(ctx, otlptracegrpc.NewClient(opts...))
 			if err != nil {
 				return err
 			}
 
-			if err := initOtelTracer(exporter, serviceName, propagators, sampleRatio); err != nil {
+			if tracerProvider, err := initOtelTracer(exporter, serviceName, propagators, sampleRatio); err != nil {
 				return err
+			} else {
+				b.tracerProviderShutdown = func() {
+					tracerProvider.Shutdown(ctx)
+				}
 			}
 		default:
 			return fmt.Errorf("unknown tracing provider: %s", provider)
@@ -188,7 +205,7 @@ func (b *Builder) RunE() cobrautil.CobraRunFunc {
 	}
 }
 
-func initOtelTracer(exporter trace.SpanExporter, serviceName string, propagators []string, sampleRatio float64) error {
+func initOtelTracer(exporter trace.SpanExporter, serviceName string, propagators []string, sampleRatio float64) (*trace.TracerProvider, error) {
 	res, err := resource.New(
 		context.Background(),
 		resource.WithAttributes(semconv.ServiceNameKey.String(serviceName)),
@@ -196,17 +213,18 @@ func initOtelTracer(exporter trace.SpanExporter, serviceName string, propagators
 		resource.WithTelemetrySDK(),
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	otel.SetTracerProvider(trace.NewTracerProvider(
+	tracerProvider := trace.NewTracerProvider(
 		trace.WithSampler(trace.ParentBased(trace.TraceIDRatioBased(sampleRatio))),
 		trace.WithBatcher(exporter),
-		trace.WithResource(res),
-	))
+		trace.WithResource(res))
+
+	otel.SetTracerProvider(tracerProvider)
 	setTracePropagators(propagators)
 
-	return nil
+	return tracerProvider, nil
 }
 
 // setTextMapPropagator sets the OpenTelemetry trace propagation format.
